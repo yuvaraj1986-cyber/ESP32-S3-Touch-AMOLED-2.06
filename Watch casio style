@@ -1,0 +1,209 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <lvgl.h>
+
+#include "pin_config.h"
+#include "Arduino_GFX_Library.h"
+#include "Arduino_DriveBus_Library.h"
+#include "SensorPCF85063.hpp"
+#include "HWCDC.h"
+
+/* ================= SERIAL ================= */
+HWCDC USBSerial;
+
+/* ================= DISPLAY ================= */
+Arduino_DataBus *bus = new Arduino_ESP32QSPI(
+  LCD_CS, LCD_SCLK,
+  LCD_SDIO0, LCD_SDIO1,
+  LCD_SDIO2, LCD_SDIO3
+);
+
+Arduino_GFX *gfx = new Arduino_CO5300(
+  bus,
+  LCD_RESET,
+  0,
+  LCD_WIDTH,
+  LCD_HEIGHT,
+  22, 0, 0, 0
+);
+
+/* ================= RTC ================= */
+SensorPCF85063 rtc;
+
+/* ================= LVGL ================= */
+static lv_disp_draw_buf_t draw_buf;
+static lv_color_t *buf1;
+static lv_disp_drv_t disp_drv;
+
+/* ================= UI OBJECTS ================= */
+static lv_obj_t *label_time;
+static lv_obj_t *label_sec;
+static lv_obj_t *label_date;
+
+/* ================= STATE ================= */
+static uint8_t mode = 0;   // 0 = full, 1 = no seconds, 2 = time only
+static uint32_t lastUpdate = 0;
+
+/* ================= DISPLAY FLUSH ================= */
+void my_disp_flush(lv_disp_drv_t *disp,
+                   const lv_area_t *area,
+                   lv_color_t *color_p)
+{
+  uint32_t w = area->x2 - area->x1 + 1;
+  uint32_t h = area->y2 - area->y1 + 1;
+
+  gfx->draw16bitRGBBitmap(
+    area->x1,
+    area->y1,
+    (uint16_t *)color_p,
+    w,
+    h
+  );
+
+  lv_disp_flush_ready(disp);
+}
+
+/* ================= TOUCH HANDLER ================= */
+void screen_touch_event(lv_event_t *e)
+{
+  mode = (mode + 1) % 3;
+
+  lv_obj_clear_flag(label_sec, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_clear_flag(label_date, LV_OBJ_FLAG_HIDDEN);
+
+  if (mode == 1) {
+    lv_obj_add_flag(label_sec, LV_OBJ_FLAG_HIDDEN);
+  } else if (mode == 2) {
+    lv_obj_add_flag(label_sec, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(label_date, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+/* ================= UPDATE TIME ================= */
+void update_watch()
+{
+  RTC_DateTime dt = rtc.getDateTime();
+
+  char buf_time[6];
+  char buf_sec[3];
+  char buf_date[16];
+
+  snprintf(buf_time, sizeof(buf_time),
+           "%02d:%02d",
+           dt.getHour(),
+           dt.getMinute());
+
+  snprintf(buf_sec, sizeof(buf_sec),
+           "%02d",
+           dt.getSecond());
+
+  snprintf(buf_date, sizeof(buf_date),
+           "%02d/%02d/%04d",
+           dt.getDay(),
+           dt.getMonth(),
+           dt.getYear());
+
+  lv_label_set_text(label_time, buf_time);
+  lv_label_set_text(label_sec, buf_sec);
+  lv_label_set_text(label_date, buf_date);
+}
+
+/* ================= SETUP ================= */
+void setup()
+{
+#ifdef DEV_DEVICE_INIT
+  DEV_DEVICE_INIT();   // AXP2101 power rails
+#endif
+
+  delay(300);
+
+  USBSerial.begin(115200);
+  USBSerial.println("Casio Watch LVGL 8");
+
+  Wire.begin(IIC_SDA, IIC_SCL);
+
+  if (!gfx->begin()) {
+    USBSerial.println("Display init failed");
+    while (1);
+  }
+
+  gfx->displayOn();
+  gfx->fillScreen(RGB565_BLACK);
+
+  if (!rtc.begin(Wire, IIC_SDA, IIC_SCL)) {
+    USBSerial.println("RTC not found");
+  }
+
+  /* ---------- LVGL INIT ---------- */
+  lv_init();
+
+  uint32_t screenWidth  = gfx->width();
+  uint32_t screenHeight = gfx->height();
+
+  buf1 = (lv_color_t *)heap_caps_malloc(
+    screenWidth * 40 * sizeof(lv_color_t),
+    MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
+  );
+
+  lv_disp_draw_buf_init(
+    &draw_buf,
+    buf1,
+    NULL,
+    screenWidth * 40
+  );
+
+  lv_disp_drv_init(&disp_drv);
+  disp_drv.hor_res = screenWidth;
+  disp_drv.ver_res = screenHeight;
+  disp_drv.flush_cb = my_disp_flush;
+  disp_drv.draw_buf = &draw_buf;
+
+  lv_disp_drv_register(&disp_drv);
+
+  /* ---------- UI ---------- */
+  lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
+  lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, 0);
+
+  label_time = lv_label_create(lv_scr_act());
+  lv_obj_set_style_text_font(label_time,
+                              &lv_font_montserrat_48, 0);
+  lv_obj_set_style_text_color(label_time,
+                              lv_color_white(), 0);
+  lv_obj_align(label_time, LV_ALIGN_TOP_MID, 0, 20);
+
+  label_sec = lv_label_create(lv_scr_act());
+  lv_obj_set_style_text_font(label_sec,
+                              &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(label_sec,
+                              lv_color_white(), 0);
+  lv_obj_align(label_sec, LV_ALIGN_CENTER, 0, 10);
+
+  label_date = lv_label_create(lv_scr_act());
+  lv_obj_set_style_text_font(label_date,
+                              &lv_font_montserrat_18, 0);
+  lv_obj_set_style_text_color(label_date,
+                              lv_color_white(), 0);
+  lv_obj_align(label_date, LV_ALIGN_BOTTOM_MID, 0, -20);
+
+  lv_obj_add_event_cb(
+    lv_scr_act(),
+    screen_touch_event,
+    LV_EVENT_CLICKED,
+    NULL
+  );
+
+  update_watch();
+}
+
+/* ================= LOOP ================= */
+void loop()
+{
+  lv_task_handler();
+
+  if (millis() - lastUpdate >= 1000) {
+    lastUpdate = millis();
+    update_watch();
+  }
+
+  delay(5);
+}
