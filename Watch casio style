@@ -9,8 +9,8 @@
 #include <XPowersLib.h>
 
 /************ WIFI CONFIG ************/
-const char* WIFI_SSID = "Yuva_Ext";
-const char* WIFI_PASS = "Logmein@123";
+const char* WIFI_SSID = "YOUR WIFI SSID";
+const char* WIFI_PASS = "YOUR WIFI PASSWORD";
 
 /************ TIME CONFIG ************/
 const char* NTP_SERVER = "pool.ntp.org";
