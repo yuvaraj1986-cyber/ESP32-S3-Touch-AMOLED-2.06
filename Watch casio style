@@ -1,209 +1,254 @@
-#include <Arduino.h>
-#include <Wire.h>
-#include <lvgl.h>
+#include <WiFi.h>
+#include <time.h>
 
-#include "pin_config.h"
 #include "Arduino_GFX_Library.h"
 #include "Arduino_DriveBus_Library.h"
-#include "SensorPCF85063.hpp"
-#include "HWCDC.h"
+#include "pin_config.h"
 
-/* ================= SERIAL ================= */
-HWCDC USBSerial;
+#include <Wire.h>
+#include <XPowersLib.h>
 
-/* ================= DISPLAY ================= */
+/************ WIFI CONFIG ************/
+const char* WIFI_SSID = "Yuva_Ext";
+const char* WIFI_PASS = "Logmein@123";
+
+/************ TIME CONFIG ************/
+const char* NTP_SERVER = "pool.ntp.org";
+const long  GMT_OFFSET_SEC = 19800;   // India +5:30
+const int   DAYLIGHT_OFFSET_SEC = 0;
+
+/************ DISPLAY ************/
+#define SCREEN_WIDTH   410
+#define SCREEN_HEIGHT  502
+
+/************ POWER MANAGEMENT ************/
+#define SCREEN_TIMEOUT_MS     20000
+#define DEEP_SLEEP_TIMEOUT_MS 180000     // 3 minutes
+#define NTP_RESYNC_MS         1800000
+
+#define BRIGHTNESS_ACTIVE     220
+#define BRIGHTNESS_DIM        60
+
+unsigned long lastTouchTime = 0;
+unsigned long lastTapTime   = 0;
+unsigned long lastNTPSync   = 0;
+
+bool screenSleeping = false;
+bool is24Hour = true;
+
+/************ DISPLAY ************/
+#define DIRECT_RENDER_MODE
+
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
-  LCD_CS, LCD_SCLK,
-  LCD_SDIO0, LCD_SDIO1,
+  LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1,
   LCD_SDIO2, LCD_SDIO3
 );
 
 Arduino_GFX *gfx = new Arduino_CO5300(
-  bus,
-  LCD_RESET,
-  0,
-  LCD_WIDTH,
-  LCD_HEIGHT,
+  bus, LCD_RESET, 0,
+  SCREEN_WIDTH, SCREEN_HEIGHT,
   22, 0, 0, 0
 );
 
-/* ================= RTC ================= */
-SensorPCF85063 rtc;
+/************ POWER ************/
+XPowersAXP2101 PMU;
 
-/* ================= LVGL ================= */
-static lv_disp_draw_buf_t draw_buf;
-static lv_color_t *buf1;
-static lv_disp_drv_t disp_drv;
+/************ TIME ************/
+struct tm timeinfo;
+char timeStr[20];
+char dateStr[32];
 
-/* ================= UI OBJECTS ================= */
-static lv_obj_t *label_time;
-static lv_obj_t *label_sec;
-static lv_obj_t *label_date;
+float batteryVoltage = 0.0;
+int   batteryPercent = 0;
 
-/* ================= STATE ================= */
-static uint8_t mode = 0;   // 0 = full, 1 = no seconds, 2 = time only
-static uint32_t lastUpdate = 0;
-
-/* ================= DISPLAY FLUSH ================= */
-void my_disp_flush(lv_disp_drv_t *disp,
-                   const lv_area_t *area,
-                   lv_color_t *color_p)
+/************ WIFI ************/
+void connectWiFi()
 {
-  uint32_t w = area->x2 - area->x1 + 1;
-  uint32_t h = area->y2 - area->y1 + 1;
-
-  gfx->draw16bitRGBBitmap(
-    area->x1,
-    area->y1,
-    (uint16_t *)color_p,
-    w,
-    h
-  );
-
-  lv_disp_flush_ready(disp);
-}
-
-/* ================= TOUCH HANDLER ================= */
-void screen_touch_event(lv_event_t *e)
-{
-  mode = (mode + 1) % 3;
-
-  lv_obj_clear_flag(label_sec, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_clear_flag(label_date, LV_OBJ_FLAG_HIDDEN);
-
-  if (mode == 1) {
-    lv_obj_add_flag(label_sec, LV_OBJ_FLAG_HIDDEN);
-  } else if (mode == 2) {
-    lv_obj_add_flag(label_sec, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(label_date, LV_OBJ_FLAG_HIDDEN);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("Connecting WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
   }
+  Serial.println("\nWiFi connected");
 }
 
-/* ================= UPDATE TIME ================= */
-void update_watch()
+/************ NTP ************/
+void syncTime()
 {
-  RTC_DateTime dt = rtc.getDateTime();
-
-  char buf_time[6];
-  char buf_sec[3];
-  char buf_date[16];
-
-  snprintf(buf_time, sizeof(buf_time),
-           "%02d:%02d",
-           dt.getHour(),
-           dt.getMinute());
-
-  snprintf(buf_sec, sizeof(buf_sec),
-           "%02d",
-           dt.getSecond());
-
-  snprintf(buf_date, sizeof(buf_date),
-           "%02d/%02d/%04d",
-           dt.getDay(),
-           dt.getMonth(),
-           dt.getYear());
-
-  lv_label_set_text(label_time, buf_time);
-  lv_label_set_text(label_sec, buf_sec);
-  lv_label_set_text(label_date, buf_date);
+  configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+  while (!getLocalTime(&timeinfo)) delay(300);
+  lastNTPSync = millis();
 }
 
-/* ================= SETUP ================= */
-void setup()
+/************ PMU ************/
+bool initPMU()
 {
-#ifdef DEV_DEVICE_INIT
-  DEV_DEVICE_INIT();   // AXP2101 power rails
-#endif
-
-  delay(300);
-
-  USBSerial.begin(115200);
-  USBSerial.println("Casio Watch LVGL 8");
-
   Wire.begin(IIC_SDA, IIC_SCL);
 
-  if (!gfx->begin()) {
-    USBSerial.println("Display init failed");
-    while (1);
+  if (!PMU.begin(Wire, 0x34, IIC_SDA, IIC_SCL)) {
+    Serial.println("AXP2101 not detected!");
+    return false;
   }
 
-  gfx->displayOn();
-  gfx->fillScreen(RGB565_BLACK);
+  PMU.enableBattVoltageMeasure();
 
-  if (!rtc.begin(Wire, IIC_SDA, IIC_SCL)) {
-    USBSerial.println("RTC not found");
-  }
+  // Initial brightness
+  PMU.setDC3Voltage(3300);   // AMOLED power rail (safe)
+  Serial.println("AXP2101 initialized");
 
-  /* ---------- LVGL INIT ---------- */
-  lv_init();
-
-  uint32_t screenWidth  = gfx->width();
-  uint32_t screenHeight = gfx->height();
-
-  buf1 = (lv_color_t *)heap_caps_malloc(
-    screenWidth * 40 * sizeof(lv_color_t),
-    MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
-  );
-
-  lv_disp_draw_buf_init(
-    &draw_buf,
-    buf1,
-    NULL,
-    screenWidth * 40
-  );
-
-  lv_disp_drv_init(&disp_drv);
-  disp_drv.hor_res = screenWidth;
-  disp_drv.ver_res = screenHeight;
-  disp_drv.flush_cb = my_disp_flush;
-  disp_drv.draw_buf = &draw_buf;
-
-  lv_disp_drv_register(&disp_drv);
-
-  /* ---------- UI ---------- */
-  lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
-  lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, 0);
-
-  label_time = lv_label_create(lv_scr_act());
-  lv_obj_set_style_text_font(label_time,
-                              &lv_font_montserrat_48, 0);
-  lv_obj_set_style_text_color(label_time,
-                              lv_color_white(), 0);
-  lv_obj_align(label_time, LV_ALIGN_TOP_MID, 0, 20);
-
-  label_sec = lv_label_create(lv_scr_act());
-  lv_obj_set_style_text_font(label_sec,
-                              &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(label_sec,
-                              lv_color_white(), 0);
-  lv_obj_align(label_sec, LV_ALIGN_CENTER, 0, 10);
-
-  label_date = lv_label_create(lv_scr_act());
-  lv_obj_set_style_text_font(label_date,
-                              &lv_font_montserrat_18, 0);
-  lv_obj_set_style_text_color(label_date,
-                              lv_color_white(), 0);
-  lv_obj_align(label_date, LV_ALIGN_BOTTOM_MID, 0, -20);
-
-  lv_obj_add_event_cb(
-    lv_scr_act(),
-    screen_touch_event,
-    LV_EVENT_CLICKED,
-    NULL
-  );
-
-  update_watch();
+  return true;
 }
 
-/* ================= LOOP ================= */
+/************ BATTERY ************/
+int voltageToPercent(float v)
+{
+  if (v >= 4.15) return 100;
+  if (v >= 4.00) return 90;
+  if (v >= 3.90) return 75;
+  if (v >= 3.80) return 60;
+  if (v >= 3.70) return 40;
+  if (v >= 3.60) return 20;
+  if (v >= 3.50) return 10;
+  return 5;
+}
+
+void updateBattery()
+{
+  batteryVoltage = PMU.getBattVoltage() / 1000.0;
+  batteryPercent = voltageToPercent(batteryVoltage);
+}
+
+/************ TOUCH ************/
+bool isTouched()
+{
+  return digitalRead(TP_INT) == LOW;
+}
+
+/************ BRIGHTNESS ************/
+void setBrightnessActive()
+{
+  PMU.setBLDO1Voltage(3300);     // Full brightness rail
+}
+
+void setBrightnessDim()
+{
+  PMU.setBLDO1Voltage(2800);     // Dim
+}
+
+/************ DISPLAY POWER ************/
+void sleepDisplay()
+{
+  gfx->displayOff();
+  setBrightnessDim();
+  screenSleeping = true;
+}
+
+void wakeDisplay()
+{
+  gfx->displayOn();
+  setBrightnessActive();
+  screenSleeping = false;
+  lastTouchTime = millis();
+}
+
+/************ UI ************/
+void drawUI()
+{
+  if (!getLocalTime(&timeinfo)) return;
+
+  if (is24Hour)
+    strftime(timeStr, sizeof(timeStr), "%H:%M:%S", &timeinfo);
+  else
+    strftime(timeStr, sizeof(timeStr), "%I:%M:%S %p", &timeinfo);
+
+  strftime(dateStr, sizeof(dateStr), "%A  %d %b %Y", &timeinfo);
+
+  gfx->fillScreen(BLACK);
+  gfx->setTextColor(WHITE);
+  gfx->setTextWrap(false);
+
+  // TIME
+  gfx->setTextSize(6);
+  gfx->setCursor(30, 170);
+  gfx->print(timeStr);
+
+  // DATE
+  gfx->setTextSize(2);
+  gfx->setCursor(60, 300);
+  gfx->print(dateStr);
+
+  // BATTERY
+  gfx->setTextSize(2);
+  gfx->setCursor(300, 20);
+  gfx->printf("%d%%", batteryPercent);
+}
+
+/************ SETUP ************/
+void setup()
+{
+  Serial.begin(115200);
+  pinMode(TP_INT, INPUT_PULLUP);
+
+  gfx->begin();
+  gfx->fillScreen(BLACK);
+
+  if (!initPMU()) {
+    gfx->setCursor(40, 200);
+    gfx->setTextSize(2);
+    gfx->println("PMU INIT FAILED");
+  }
+
+  connectWiFi();
+  syncTime();
+
+  setBrightnessActive();
+  lastTouchTime = millis();
+}
+
+/************ LOOP ************/
 void loop()
 {
-  lv_task_handler();
+  bool touched = isTouched();
 
-  if (millis() - lastUpdate >= 1000) {
-    lastUpdate = millis();
-    update_watch();
+  if (touched) {
+    unsigned long now = millis();
+
+    // Double tap detection
+    if (now - lastTapTime < 400) {
+      is24Hour = !is24Hour;
+    }
+    lastTapTime = now;
+
+    if (screenSleeping) wakeDisplay();
+    lastTouchTime = now;
+    delay(200);
   }
 
-  delay(5);
+  // Screen dim
+  if (!screenSleeping &&
+      millis() - lastTouchTime > SCREEN_TIMEOUT_MS) {
+    sleepDisplay();
+  }
+
+  // Optional deep sleep
+  if (millis() - lastTouchTime > DEEP_SLEEP_TIMEOUT_MS) {
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)TP_INT, 0);
+    esp_deep_sleep_start();
+  }
+
+  updateBattery();
+
+  // Periodic NTP sync
+  if (WiFi.status() == WL_CONNECTED &&
+      millis() - lastNTPSync > NTP_RESYNC_MS) {
+    syncTime();
+  }
+
+  if (!screenSleeping) {
+    drawUI();
+  }
+
+  delay(1000);
 }
+
